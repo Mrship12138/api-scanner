@@ -17,6 +17,27 @@ const USER_AGENT =
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS', 'HEAD'];
 
+const CONFIG_ADAPTERS = [
+  {
+    name: 'common-api-config',
+    fields: {
+      apiUrl: ['apiUrl', 'baseURL', 'baseUrl', 'apiBaseUrl', 'API_BASE_URL', 'VITE_API_BASE_URL', 'REACT_APP_API_BASE_URL'],
+      requestPrefix: ['requestPrefix', 'apiPrefix', 'baseApi', 'BASE_API', 'VITE_API_PREFIX', 'REACT_APP_API_PREFIX'],
+      projectPrefix: ['projectPrefix', 'publicPath', 'base', 'assetsPublicPath']
+    }
+  }
+];
+
+const API_EXTRACTOR_ADAPTERS = [
+  { name: 'axios-method', confidence: 'high' },
+  { name: 'fetch', confidence: 'high' },
+  { name: 'request-object', confidence: 'high' },
+  { name: 'jquery-ajax', confidence: 'high' },
+  { name: 'graphql', confidence: 'medium' },
+  { name: 'url-property', confidence: 'medium' },
+  { name: 'string-literal', confidence: 'low' }
+];
+
 function usage() {
   console.log(`
 Usage:
@@ -572,14 +593,28 @@ function stripComments(text) {
 
 function extractConfig(jsText) {
   const text = stripComments(jsText);
-  const config = {};
-  const strFields = ['apiUrl', 'requestPrefix', 'projectPrefix'];
+  const config = { adapters: [] };
   const boolFields = ['isOpenNewWindow'];
 
-  for (const field of strFields) {
-    const re = new RegExp(`${field}\\s*:\\s*(['"])(.*?)\\1`);
-    const value = text.match(re)?.[2];
-    if (value !== undefined) config[field] = value;
+  for (const adapter of CONFIG_ADAPTERS) {
+    let matched = false;
+    for (const [targetField, aliases] of Object.entries(adapter.fields)) {
+      for (const alias of aliases) {
+        const patterns = [
+          new RegExp(`${alias}\\s*:\\s*(['"])(.*?)\\1`),
+          new RegExp(`${alias}\\s*=\\s*(['"])(.*?)\\1`),
+          new RegExp(`['"]${alias}['"]\\s*:\\s*(['"])(.*?)\\1`)
+        ];
+        for (const re of patterns) {
+          const value = text.match(re)?.[2];
+          if (value !== undefined && config[targetField] === undefined) {
+            config[targetField] = value;
+            matched = true;
+          }
+        }
+      }
+    }
+    if (matched) config.adapters.push(adapter.name);
   }
 
   for (const field of boolFields) {
@@ -594,13 +629,14 @@ function extractConfig(jsText) {
   }
   if (microApps.length) config.microApps = microApps;
 
+  if (!config.adapters.length) delete config.adapters;
   return config;
 }
 
 function inferApiBase(appUrl, config) {
   const app = new URL(appUrl);
-  const apiUrl = config.apiUrl || '';
-  const requestPrefix = config.requestPrefix || '';
+  const apiUrl = config.apiUrl || config.baseURL || '';
+  const requestPrefix = config.requestPrefix || config.apiPrefix || '';
   const projectPrefix = config.projectPrefix || '';
 
   if (/^https?:\/\//i.test(apiUrl)) {
@@ -613,6 +649,41 @@ function inferApiBase(appUrl, config) {
   }
 
   return app.origin;
+}
+
+function detectTechnologies(html, jsSamples, config) {
+  const text = `${html || ''}\n${jsSamples.join('\n').slice(0, 3_000_000)}`;
+  const frameworks = [];
+  const bundlers = [];
+  const libraries = [];
+
+  const addIf = (list, name, re) => {
+    if (re.test(text) && !list.includes(name)) list.push(name);
+  };
+
+  addIf(frameworks, 'Vue', /\bnew Vue\b|\bVue\.use\b|vue-router|vuex|__VUE__/i);
+  addIf(frameworks, 'React', /\bReactDOM\.render\b|\bcreateRoot\s*\(|__REACT_DEVTOOLS_GLOBAL_HOOK__|\/react(?:-dom)?\//i);
+  addIf(frameworks, 'Angular', /\bng-version\b|@angular\/core|\bplatformBrowserDynamic\b/i);
+  addIf(frameworks, 'qiankun', /\bqiankun\b|registerMicroApps|single-spa/i);
+
+  addIf(bundlers, 'Webpack', /webpackJsonp|__webpack_require__|webpackChunk|webpackBootstrap/i);
+  addIf(bundlers, 'Vite', /\/@vite\/client|import\.meta\.env|__vite__|vite\/preload-helper/i);
+  addIf(bundlers, 'Next.js', /__NEXT_DATA__|\/_next\/static\//i);
+  addIf(bundlers, 'Nuxt', /__NUXT__|\/_nuxt\//i);
+  addIf(bundlers, 'Umi', /umi\.(?:js|css)|\/umi\./i);
+
+  addIf(libraries, 'axios', /\baxios\b/i);
+  addIf(libraries, 'fetch', /\bfetch\s*\(/i);
+  addIf(libraries, 'Element UI', /\.el-button|element-ui/i);
+  addIf(libraries, 'Ant Design', /ant-design|\.ant-btn/i);
+  addIf(libraries, 'ECharts', /\becharts\b/i);
+
+  return {
+    frameworks,
+    bundlers,
+    libraries,
+    configAdapters: config.adapters || []
+  };
 }
 
 function looksLikeEndpoint(value) {
@@ -719,6 +790,14 @@ function extractEndpointsFromJs(jsText, sourceUrl, appUrl, apiBase) {
     add(match[3], match[1].toUpperCase(), match.index, 'method-call', 'high');
   }
 
+  for (const match of text.matchAll(/\b(?:this\.)?(?:http|httpClient|request|umiRequest)\s*\.\s*(get|post|put|delete|patch|head|options)\s*\(\s*(['"`])([^'"`]+)\2/gi)) {
+    add(match[3], match[1].toUpperCase(), match.index, 'http-client-method', 'high');
+  }
+
+  for (const match of text.matchAll(/\b(?:superagent|request)\s*\.\s*(get|post|put|delete|patch|head|options)\s*\(\s*(['"`])([^'"`]+)\2/gi)) {
+    add(match[3], match[1].toUpperCase(), match.index, 'superagent-method', 'high');
+  }
+
   for (const match of text.matchAll(/\bfetch\s*\(\s*(['"`])([^'"`]+)\1/gi)) {
     add(match[2], inferMethod(snippet(text, match.index)), match.index, 'fetch', 'high');
   }
@@ -735,6 +814,14 @@ function extractEndpointsFromJs(jsText, sourceUrl, appUrl, apiBase) {
     const url = obj.match(/\burl\s*:\s*(['"`])([^'"`]+)\1/i)?.[2];
     const method = obj.match(/\b(?:type|method)\s*:\s*(['"`])([^'"`]+)\1/i)?.[2]?.toUpperCase();
     add(url, method, match.index, 'jquery-ajax', url ? 'high' : 'low');
+  }
+
+  for (const match of text.matchAll(/\b(?:gql|graphql)\s*(?:\(|`)/gi)) {
+    const context = snippet(text, match.index, 800);
+    const graphUrl = context.match(/\burl\s*:\s*(['"`])([^'"`]+)\1/i)?.[2]
+      || context.match(/\bendpoint\s*:\s*(['"`])([^'"`]+)\1/i)?.[2]
+      || '/graphql';
+    add(graphUrl, 'POST', match.index, 'graphql', 'medium');
   }
 
   for (const match of text.matchAll(/\burl\s*:\s*(['"`])([^'"`]+)\1/gi)) {
@@ -791,6 +878,8 @@ function isLikelyWebpackChunkUrl(candidateUrl, sourceUrl) {
     const file = path.posix.basename(candidate.pathname);
     if (/^(chunk-|app\.|runtime\.|vendors?\.|chunk-vendors\.|noprefetch-|[0-9]+\.)/i.test(file)) return true;
     if (/\/js\//i.test(candidate.pathname) && /^[A-Za-z0-9._-]+\.[a-f0-9]{6,}\.js$/i.test(file)) return true;
+    if (/\/(?:_next|_nuxt|assets|static)\//i.test(candidate.pathname)) return true;
+    if (/\/assets\/[A-Za-z0-9._-]+-[A-Za-z0-9_-]{6,}\.js$/i.test(candidate.pathname)) return true;
     return false;
   } catch {
     return false;
@@ -931,6 +1020,16 @@ function buildMarkdownReport(scan) {
       lines.push('');
     }
 
+    if (app.technologies) {
+      lines.push(`### Detected Stack`);
+      lines.push('');
+      lines.push(`- Frameworks: ${(app.technologies.frameworks || []).join(', ') || 'Unknown'}`);
+      lines.push(`- Bundlers: ${(app.technologies.bundlers || []).join(', ') || 'Unknown'}`);
+      lines.push(`- Libraries: ${(app.technologies.libraries || []).join(', ') || 'Unknown'}`);
+      lines.push(`- Config Adapters: ${(app.technologies.configAdapters || []).join(', ') || 'None'}`);
+      lines.push('');
+    }
+
     lines.push(`### JavaScript Files`);
     lines.push('');
     const realJsFiles = app.jsFiles.filter((item) => item.ok && item.isJavaScript);
@@ -1018,6 +1117,7 @@ async function scanApp(app, options, visitedApps) {
 
   const endpoints = new Map();
   const jsFiles = [];
+  const jsSamples = [];
   const jsQueue = [...initialJsUrls];
   const queued = new Set(jsQueue);
   let restoredSourceCount = 0;
@@ -1045,6 +1145,7 @@ async function scanApp(app, options, visitedApps) {
         errors.push(`Skipped non-JS response ${jsUrl}: ${resp.contentType || 'unknown content-type'}`);
         continue;
       }
+      if (jsSamples.length < 8) jsSamples.push(resp.text.slice(0, 500000));
       if (options.routeChunks) {
         for (const discoveredUrl of extractJsUrlsFromJs(resp.text, jsUrl)) {
           if (!isLikelyWebpackChunkUrl(discoveredUrl, jsUrl)) continue;
@@ -1112,6 +1213,7 @@ async function scanApp(app, options, visitedApps) {
     server: htmlResp.server,
     apiBase,
     config,
+    technologies: detectTechnologies(htmlResp.text, jsSamples, config),
     jsFiles,
     jsStats: {
       total: jsFiles.length,
