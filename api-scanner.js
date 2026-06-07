@@ -92,6 +92,7 @@ function parseArgs(argv) {
     harPath: '',
     headers: {},
     cookie: '',
+    ignoreCertErrors: false,
     statusRules: '',
     statusFilter: null,
     concurrency: 8,
@@ -143,6 +144,8 @@ function parseArgs(argv) {
     } else if (arg === '--cookie') {
       args.cookie = argv[++i] || '';
       if (args.cookie) args.headers.cookie = args.cookie;
+    } else if (arg === '--ignore-cert-errors') {
+      args.ignoreCertErrors = true;
     } else if (arg === '--status') {
       args.statusRules = argv[++i] || '';
     } else if (arg === '--concurrency') {
@@ -310,18 +313,45 @@ function groupEndpointsByMethod(items) {
 }
 
 async function fetchText(url, timeoutMs, options = {}) {
-  return requestText(url, timeoutMs, 0, options);
+  try {
+    return await requestText(url, timeoutMs, 0, options);
+  } catch (error) {
+    if (!options.ignoreCertErrors && isCertificateError(error)) {
+      options.ignoreCertErrors = true;
+      options.autoIgnoredCertErrors = true;
+      logProgress(options, `certificate: ${error.code || error.message}; retry with certificate verification disabled`);
+      return requestText(url, timeoutMs, 0, options);
+    }
+    throw error;
+  }
+}
+
+function isCertificateError(error) {
+  const code = String(error?.code || '');
+  const message = String(error?.message || '');
+  return [
+    'CERT_HAS_EXPIRED',
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'UNABLE_TO_GET_ISSUER_CERT',
+    'ERR_TLS_CERT_ALTNAME_INVALID'
+  ].includes(code) || /certificate|cert|self[- ]signed|expired|unable to verify/i.test(message);
 }
 
 function requestText(url, timeoutMs, redirectCount, options) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     const client = parsed.protocol === 'https:' ? https : http;
-    const req = client.request(parsed, {
+    const requestOptions = {
       method: 'GET',
       timeout: timeoutMs,
       headers: mergeHeaders(options)
-    }, (res) => {
+    };
+    if (parsed.protocol === 'https:' && options?.ignoreCertErrors) {
+      requestOptions.rejectUnauthorized = false;
+    }
+    const req = client.request(parsed, requestOptions, (res) => {
       const status = res.statusCode || 0;
       const location = res.headers.location;
       if ([301, 302, 303, 307, 308].includes(status) && location && redirectCount < 5) {
@@ -440,6 +470,9 @@ async function collectBrowserJs(pageUrl, options, apiBase = '') {
     `--user-data-dir=${profileDir}`,
     'about:blank'
   ];
+  if (options.ignoreCertErrors) {
+    args.splice(args.length - 1, 0, '--ignore-certificate-errors', '--allow-insecure-localhost');
+  }
   const child = spawn(chromePath, args, { stdio: 'ignore', windowsHide: true });
   const errors = [];
   logProgress(options, `browser: launch headless Chrome for ${pageUrl}`);
@@ -655,8 +688,11 @@ function withCdp(wsUrl, callback) {
 }
 
 function extractAttr(tag, name) {
-  const re = new RegExp(`${name}\\s*=\\s*(['"])(.*?)\\1`, 'i');
-  return tag.match(re)?.[2] || null;
+  const quoted = new RegExp(`${name}\\s*=\\s*(['"])(.*?)\\1`, 'i');
+  const quotedMatch = tag.match(quoted);
+  if (quotedMatch) return quotedMatch[2];
+  const unquoted = new RegExp(`${name}\\s*=\\s*([^\\s"'=<>` + '`' + `]+)`, 'i');
+  return tag.match(unquoted)?.[1] || null;
 }
 
 function isPlausibleScriptUrl(url) {
@@ -1147,6 +1183,7 @@ function buildMarkdownReport(scan) {
   lines.push(`- Generated At: ${new Date().toISOString()}`);
   lines.push(`- Apps Scanned: ${scan.apps.length}`);
   lines.push(`- Output Min Confidence: ${scan.minConfidence}`);
+  lines.push(`- Certificate Verification Disabled: ${scan.ignoreCertErrors ? (scan.autoIgnoredCertErrors ? 'auto' : 'yes') : 'no'}`);
   lines.push('');
 
   for (const app of scan.apps) {
@@ -1412,6 +1449,7 @@ function buildHtmlReport(scan) {
       <span class="pill">Generated: ${escapeHtml(new Date().toISOString())}</span>
       <span class="pill">Apps: ${scan.apps.length}</span>
       <span class="pill">Min Confidence: ${escapeHtml(scan.minConfidence)}</span>
+      <span class="pill">Cert Verification Disabled: ${scan.ignoreCertErrors ? (scan.autoIgnoredCertErrors ? 'auto' : 'yes') : 'no'}</span>
     </div>
     <div class="stats">
       <span class="pill">Interfaces: ${endpointRows.length}</span>
@@ -1754,6 +1792,8 @@ async function main() {
     minConfidence: options.minConfidence,
     statusRules: options.statusRules,
     foundBy: options.foundBy,
+    ignoreCertErrors: options.ignoreCertErrors,
+    autoIgnoredCertErrors: options.autoIgnoredCertErrors,
     apps: reportApps
   };
   const allEndpoints = uniqueBy(

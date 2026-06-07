@@ -91,3 +91,5 @@ scan-results/<domain>/
 ## Notes
 
 This is static plus first-page runtime analysis. It does not guarantee complete coverage for apps that require login, permissions, business clicks, encrypted payloads, or server-generated route menus.
+
+When an HTTPS certificate is expired or self-signed, the scanner first tries normal verification, then automatically retries with certificate verification disabled for that scan.
